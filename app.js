@@ -55,15 +55,30 @@
     pickVoice();
     speechSynthesis.onvoiceschanged = pickVoice;
   }
-  function speak(text) {
-    if (!('speechSynthesis' in window)) return;
+  // iOS: speech must be "unlocked" by a tap, and speak() right after cancel() is often dropped
+  let unlocked = false;
+  function unlockSpeech() {
+    if (unlocked || !('speechSynthesis' in window)) return;
+    unlocked = true;
+    try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch (e) {}
+  }
+  ['touchstart', 'click'].forEach(ev => document.addEventListener(ev, unlockSpeech, { passive: true }));
+  function speak(text, onFail) {
+    if (!('speechSynthesis' in window)) { if (onFail) onFail('Ta przeglądarka nie obsługuje mowy.'); return; }
     try {
+      pickVoice();
       speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'pt-PT';
-      if (ptVoice) u.voice = ptVoice;
-      u.rate = 0.9;
-      speechSynthesis.speak(u);
+      setTimeout(() => {
+        try {
+          const u = new SpeechSynthesisUtterance(text);
+          u.lang = 'pt-PT';
+          if (ptVoice) u.voice = ptVoice;
+          u.rate = 0.9; u.volume = 1;
+          if (onFail) u.onerror = e => onFail('Błąd mowy: ' + (e && e.error || '?'));
+          speechSynthesis.resume();
+          speechSynthesis.speak(u);
+        } catch (e) {}
+      }, 60);
     } catch (e) {}
   }
   const speakBtn = text => h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Odtwórz', onclick: () => speak(text) }, '🔊');
@@ -87,22 +102,26 @@
   }
 
   // ---------- views ----------
+  // Lesson status comes from the words themselves (not the lesson number), so reordering the
+  // vocabulary never loses or misplaces progress.
+  const isLearned = w => !!(S.words[w.pt] && S.words[w.pt].learned != null);
+  const lessonDone = i => { const ws = lessonWords(i); return ws.length > 0 && ws.every(isLearned); };
   function lessonWords(i) { return VOCAB.slice(i * LESSON_SIZE, i * LESSON_SIZE + LESSON_SIZE); }
   const lessonCount = () => Math.floor(VOCAB.length / LESSON_SIZE) + (VOCAB.length % LESSON_SIZE >= 5 ? 1 : 0);
 
   function viewLessons() {
     const n = lessonCount();
     let next = 0;
-    while (next < n && S.lessons[next]) next++;
+    while (next < n && lessonDone(next)) next++;
     const list = h('div', { class: 'list' });
     for (let i = 0; i < n; i++) {
       const ws = lessonWords(i);
       if (!ws.length) continue;
-      const done = S.lessons[i];
+      const done = lessonDone(i) ? (S.lessons[i] || { score: null }) : null;
       const card = h('button', { class: 'card lesson' + (done ? ' done' : '') + (i === next ? ' next' : ''), onclick: () => startLesson(i) },
         h('div', { class: 'lesson-head' },
           h('strong', null, 'Lekcja ' + (i + 1)),
-          h('span', { class: 'badge' }, done ? '✓ ' + done.score + '%' : (i === next ? 'następna' : ''))),
+          h('span', { class: 'badge' }, done ? '✓' + (done.score != null ? ' ' + done.score + '%' : '') : (i === next ? 'następna' : ''))),
         h('div', { class: 'muted small' }, ws.slice(0, 5).map(w => w.pt).join(' · ') + ' …'));
       list.append(card);
     }
@@ -126,7 +145,7 @@
         : h('div', { class: 'card center' },
             h('div', { class: 'big' }, r.items.length),
             h('div', { class: 'muted' }, 'słówek na dziś' + (r.dueCount ? ' (' + r.dueCount + ' do powtórki wg harmonogramu)' : '')),
-            h('p', { class: 'muted small' }, 'Widzisz angielskie słowo – wpisujesz portugalskie. Im więcej błędów, tym więcej słówek (30–60).'),
+            h('p', { class: 'muted small' }, 'Widzisz angielskie słowo – wybierasz portugalskie z 4 opcji. Apka sama ocenia, jak dobrze znasz słowo (po poprawności i czasie odpowiedzi). Im więcej błędów, tym więcej słówek (30–60).'),
             doneToday ? h('p', { class: 'ok-text' }, '✓ Dzisiejsza powtórka zrobiona') : null,
             h('button', { class: 'btn primary', onclick: () => startReview(r.items) }, doneToday ? 'Powtórz jeszcze raz' : 'Zacznij powtórkę')),
       learned >= 4 ? h('div', null,
@@ -158,7 +177,7 @@
     const mastered = ws.filter(L.mastered).length;
     const rec = S.log.slice(-100);
     const acc = rec.length ? Math.round(100 * rec.filter(Boolean).length / rec.length) : null;
-    const lessonsDone = Object.keys(S.lessons).length;
+    let lessonsDone = 0; for (let i = 0; i < lessonCount(); i++) if (lessonDone(i)) lessonsDone++;
     const ta = h('textarea', { class: 'backup', rows: 4, placeholder: 'Wklej tu kopię zapasową…' });
     shell(h('div', { class: 'page' },
       h('h1', null, 'Postępy'),
@@ -168,6 +187,17 @@
         stat(lessonsDone, 'lekcje ukończone'),
         stat((S.streak || 0) + ' 🔥', 'dni z rzędu'),
         stat(acc == null ? '—' : acc + '%', 'skuteczność (ost. 100)')),
+      h('h2', null, 'Dźwięk'),
+      (() => {
+        const info = h('p', { class: 'muted small' }, '');
+        const voices = () => ('speechSynthesis' in window ? speechSynthesis.getVoices().filter(v => /^pt/i.test(v.lang)).map(v => v.name + ' (' + v.lang + ')') : []);
+        const show = extra => { const v = voices(); info.textContent = (v.length ? 'Głosy portugalskie: ' + v.join(', ') : 'Brak głosu portugalskiego na tym telefonie.') + (extra ? ' ' + extra : ''); };
+        show();
+        return h('div', null,
+          h('button', { class: 'btn', onclick: () => { show(); speak('Olá! Bom dia, como está?', m => show(m)); } }, '🔊 Test dźwięku'),
+          info,
+          h('p', { class: 'muted small' }, 'Brak dźwięku? Wyłącz wyciszenie (przełącznik z boku iPhone’a), zwiększ głośność i pobierz głos: Ustawienia → Dostępność → Treści mówione → Głosy → Portugalski (Portugalia).'));
+      })(),
       h('h2', null, 'Kopia zapasowa'),
       h('p', { class: 'muted small' }, 'Postępy są zapisane tylko w tej przeglądarce. Skopiuj kopię i schowaj np. w Notatkach – przyda się przy zmianie telefonu.'),
       h('div', { class: 'row' },
@@ -262,6 +292,7 @@
     opts = opts || {};
     return {
       render(api) {
+        const t0 = Date.now();
         api.body.append(prompt);
         const list = h('div', { class: 'options' });
         options.forEach(o => {
@@ -275,7 +306,7 @@
               [...list.children].forEach((x, i) => { if (options[i].key === correctKey) x.classList.add('right'); });
             }
             if (opts.speakOnAnswer) speak(opts.speakOnAnswer);
-            api.answer(ok, ok ? 'Dobrze!' : (opts.reveal || ''));
+            api.answer(ok, ok ? 'Dobrze!' : (opts.reveal || ''), ok && opts.auto ? { q: opts.auto(Date.now() - t0) } : undefined);
           });
           list.append(b);
         });
@@ -330,6 +361,15 @@
         make(e) {
           return qChoice(e, promptBox(posChip(e), h('div', { class: 'word' }, e.en)),
             opts4(e, v => L.display(v), v => v.pt), e.pt, { reveal: L.display(e), speakOnAnswer: L.display(e) });
+        }
+      };
+    },
+    reviewChoice(words, onResult) {
+      return {
+        title: 'Wybierz po portugalsku', hint: 'Zobaczysz angielskie słowo. Wybierz portugalskie.', items: L.shuffle(words), onResult,
+        make(e) {
+          return qChoice(e, promptBox(posChip(e), h('div', { class: 'word' }, e.en)),
+            opts4(e, v => L.display(v), v => v.pt), e.pt, { reveal: 'Poprawnie: ' + L.display(e), speakOnAnswer: L.display(e), auto: ms => L.autoGrade(true, ms, S.words[e.pt]) });
         }
       };
     },
@@ -498,7 +538,7 @@
       const day = L.dayNumber();
       const total = Object.values(mistakes).reduce((a, b) => a + b, 0);
       const score = Math.max(0, Math.round(100 - 100 * total / (words.length * 5)));
-      words.forEach(w => { S.words[w.pt] = L.learn(S.words[w.pt], day, mistakes[w.pt] || 0, selfRate[w.pt]); });
+      words.forEach(w => { if (!isLearned(w)) S.words[w.pt] = L.learn(S.words[w.pt], day, mistakes[w.pt] || 0, selfRate[w.pt]); });
       S.lessons[i] = { score, date: day };
       touchStreak(); save();
       shell(h('div', { class: 'page center' },
@@ -522,13 +562,10 @@
       if (S.log.length > 300) S.log = S.log.slice(-300);
       save();
     };
-    const ex = EX.type(items, (e, correct, q, first) => {
+    const ex = EX.reviewChoice(items, (e, correct, q) => {
       if (firstTry[e.pt] !== undefined) return;
       if (!correct) { firstTry[e.pt] = false; apply(e, 1); }
-      else if (q === 3) { firstTry[e.pt] = true; apply(e, 3); }
-    }, (e, q) => {
-      if (firstTry[e.pt] !== undefined) return;
-      firstTry[e.pt] = true; apply(e, q);
+      else { firstTry[e.pt] = true; apply(e, q || 4); }
     });
     ex.intro = false;
     runExercises([ex], mistakes => {

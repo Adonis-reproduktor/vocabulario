@@ -119,6 +119,19 @@
     return rec;
   };
 
+  // Automatic grade for a review answer (no self-rating): wrong -> 1; correct -> 3/4/5
+  // from response time, tempered by the word's history so hard words are not rushed along.
+  L.autoGrade = function (correct, ms, rec) {
+    if (!correct) return 1;
+    let q = ms <= 3500 ? 5 : ms <= 8000 ? 4 : 3;
+    if (ms > 60000) q = 3;                       // walked away / distracted
+    rec = rec || {};
+    if (!rec.reps) q = Math.min(q, 4);           // first review of a new word: be careful
+    if ((rec.lapses || 0) >= 2) q = Math.min(q, 4); // word that keeps failing
+    if ((rec.lapses || 0) >= 4) q = Math.min(q, 3);
+    return q;
+  };
+
   L.mastered = rec => !!rec && rec.learned != null && (rec.interval || 0) >= 21;
 
   L.errorRate = function (log) {
